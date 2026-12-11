@@ -85,4 +85,12 @@ ol.steps{margin:0;padding-left:20px;display:grid;gap:11px;font-size:13.5px}
 ol.steps li{padding-left:2px}
 ol.steps li::marker{color:var(--amber);font-family:var(--num)}
 .foot{color:var(--faint);font-size:12px;margin-top:16px}
+.evidence{display:grid;grid-template-columns:repeat(4,1fr);gap:8px;margin:10px 0}
+.evidence .stat b{font-size:17px}
+.lanes{display:flex;flex-wrap:wrap;gap:6px;margin-top:8px}
+.verdict{font-family:var(--num);font-size:10.5px;font-weight:700;letter-spacing:.05em;border-radius:4px;padding:1px 6px}
+.verdict.FARM{color:#161006;background:var(--amber)}
+.verdict.MARGINAL{color:var(--amber);border:1px solid var(--amber)}
+.verdict.WAIT{color:var(--faint);border:1px solid var(--line)}
+@media (max-width:920px){.evidence{grid-template-columns:1fr 1fr}}
 @media (max-width:920px){.hero{grid-template-columns:1fr}.wrap{padding:16px 14px 40px}.field input{min-width:0;width:100%}}

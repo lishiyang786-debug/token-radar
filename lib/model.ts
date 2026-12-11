@@ -1,4 +1,22 @@
-// Token Radar model v2 — category-relative implied valuation, derived entirely from the snapshot.
+// Token Radar model v3 — expected value: category-relative valuation x launch probability,
+// derived entirely from the snapshot. (v1/v2 ranked by valuation alone; review of the public
+// leaderboard showed the front of the field pricing both halves, and a valuation for a token
+// that never launches is worth nothing to a farmer, so v3 ranks by the product.)
+//
+// The probability half: among the 442 standalone protocols in the snapshot (the ranked 198 plus
+// 244 whose token already trades; the other 316 records are exchange balance sheets and
+// wrapped/staked/bridged products, accounted for in the dashboard's lane table), 55% record a
+// live token. A logistic regression on log TVL, age, age-missing, chain breadth, 7-day momentum
+// and the category's smoothed live rate estimates how much a pre-token protocol looks like the
+// ones that did launch. It is validated honestly: 5-fold cross-validation by slug hash, category
+// rates recomputed inside each training fold so no fold sees its own labels, and the out-of-fold
+// AUC and Brier score are printed on the dashboard next to the null (base-rate) Brier. The final
+// model refits on all 442. This estimates resemblance to launched protocols, not a promise.
+//
+// Farm economics: each plan is costed (transactions x per-chain gas, plus fees) against a stated
+// assumption — a qualifying wallet receives a flat $250 median airdrop if a token launches —
+// giving an expected reward of p x $250 and a net $/hour over the plan's active time, bucketed
+// FARM / MARGINAL / WAIT. The $250 is an assumption, labelled as one wherever it is used.
 //
 // Why this method (the short version the dashboard also tells the reader):
 //   A pre-token protocol has no price, but the snapshot already contains the market's own answer
@@ -100,6 +118,12 @@ export interface ModelConstants {
   size_range_mult: number;
   size_full_usd: number;
   watchlist_mult: number;
+  prob_l2: number;
+  prob_folds: number;
+  prob_cat_smooth_k: number;
+  airdrop_assumption_usd: number;
+  farm_verdict_min_per_hour: number;
+  marginal_verdict_min_per_hour: number;
 }
 
 export const MODEL: ModelConstants = {
@@ -123,9 +147,15 @@ export const MODEL: ModelConstants = {
   size_range_mult: 0.1,
   size_full_usd: 1_000_000_000,
   watchlist_mult: 1.1,
+  prob_l2: 2.0,
+  prob_folds: 5,
+  prob_cat_smooth_k: 8,
+  airdrop_assumption_usd: 250,
+  farm_verdict_min_per_hour: 15,
+  marginal_verdict_min_per_hour: 5,
 };
 
-export const MODEL_VERSION = 'radar-2.1 category-relative, small-sample capped';
+export const MODEL_VERSION = 'radar-3 expected value (valuation x launch probability)';
 
 /** How many live-token protocols the dashboard's Live view carries, by market cap. */
 export const LIVE_ROWS = 30;
@@ -157,6 +187,19 @@ export interface BoardRow {
     breadth_multiplier: number;
     size_multiplier: number;
     watchlist_multiplier: number;
+    valuation_usd: number;
+    launch_probability: number;
+  };
+  farm: {
+    capital_usd: number;
+    tx_count: number;
+    gas_usd: number;
+    fees_usd: number;
+    total_cost_usd: number;
+    active_hours: number;
+    expected_reward_usd: number;
+    net_per_hour_usd: number;
+    verdict: 'FARM' | 'MARGINAL' | 'WAIT';
   };
   farm_steps: string[];
 }
@@ -187,6 +230,27 @@ export interface CategoryStat {
   multiple: number;
 }
 
+/** Out-of-fold validation of the launch-probability model, printed on the dashboard. */
+export interface ProbabilityReport {
+  universe: number;
+  live: number;
+  pre_token: number;
+  base_rate: number;
+  folds: number;
+  auc: number;
+  brier: number;
+  null_brier: number;
+  features: string[];
+}
+
+/** Where every one of the snapshot's protocols went: the lanes sum to the snapshot total. */
+export interface LaneAccounting {
+  total: number;
+  ranked_pre_token: number;
+  live_standalone: number;
+  excluded_products: number;
+}
+
 /** Everything the dashboard renders. */
 export interface RadarData {
   as_of: string;
@@ -199,6 +263,9 @@ export interface RadarData {
   board_size: number;
   early_size: number;
   live_size: number;
+  probability: ProbabilityReport;
+  lanes: LaneAccounting;
+  verdicts: { FARM: number; MARGINAL: number; WAIT: number };
   categories: CategoryStat[];
   rows: RadarRow[];
   live: LiveRow[];
@@ -233,16 +300,22 @@ const WRAPPED_WORD = /\b(wrapped|staked|staking)\b/i;
 const EXCHANGE_PREFIX = /^(Binance|Coinbase|Bybit|Kraken|Bitget|OKX|Bitfinex|Gemini)\b/;
 
 /**
- * Whether a pre-token record is a standalone product that could launch a token of its own,
- * using the same exclusions the snapshot's watchlist definition uses.
+ * Whether a record is a standalone product (not an exchange balance sheet, a wrapped/staked/
+ * bridged product of a token that already trades, or a versioned pool), using the same
+ * exclusions the snapshot's watchlist definition uses. Standalone protocols are the universe
+ * for both the board and the launch-probability model.
  */
-export function isRankable(p: SnapshotProtocol): boolean {
-  if (!isPreToken(p)) return false;
+export function isStandalone(p: SnapshotProtocol): boolean {
   if (p.category !== null && PRODUCT_CATEGORIES.has(p.category)) return false;
   if (VERSIONED.test(p.name)) return false;
   if (WRAPPED_WORD.test(p.name)) return false;
   if (EXCHANGE_PREFIX.test(p.name)) return false;
   return true;
+}
+
+/** Whether a protocol is ranked: standalone and recording no token yet. */
+export function isRankable(p: SnapshotProtocol): boolean {
+  return isPreToken(p) && isStandalone(p);
 }
 
 function median(sorted: number[]): number {
@@ -297,6 +370,126 @@ export function categoryMultiples(snapshot: Snapshot, model: ModelConstants = MO
   return { global: round4(globalMedian), byCategory };
 }
 
+// ------------------------------------------------------------------ launch probability
+//
+// Logistic regression over the standalone universe, label = records a live token. Features are
+// deliberately few and monotone-sensible: log TVL, age in years (capped, median-imputed with a
+// missing flag), log chain breadth, clamped 7-day momentum, and the category's smoothed live
+// rate. Validation is 5-fold cross-validation split by slug hash; category rates are recomputed
+// inside each training fold, so a fold's labels never leak into its own features. The reported
+// AUC/Brier are out-of-fold; the scoring model refits on the whole universe with the same
+// hyper-parameters. Full-batch gradient descent with a fixed iteration count: deterministic in
+// the snapshot alone, no randomness anywhere.
+
+const PROB_FEATURES = ['log10 TVL', 'age (years, capped at 8)', 'age missing', 'log chain breadth', '7d momentum (clamped)', 'category live rate (smoothed)'];
+
+interface ProbModel {
+  weights: number[];
+  bias: number;
+  mean: number[];
+  sd: number[];
+  catRate: Map<string, number>;
+  baseRate: number;
+  medianAgeYears: number;
+}
+
+function probFeatures(p: SnapshotProtocol, asOf: string, medianAgeYears: number, catRate: Map<string, number>, baseRate: number): number[] {
+  const age = ageDays(asOf, p.listed_at);
+  const ageYears = age === null ? medianAgeYears : Math.min(age / 365.25, 8);
+  return [
+    Math.log10(Math.max(p.tvl_usd, 1)),
+    ageYears,
+    age === null ? 1 : 0,
+    Math.log1p(Math.min(p.chains.length, 20)),
+    clamp(p.change_7d ?? 0, -30, 60) / 100,
+    catRate.get(p.category ?? 'Other') ?? baseRate,
+  ];
+}
+
+function fitProbability(rows: SnapshotProtocol[], asOf: string, medianAgeYears: number, model: ModelConstants): ProbModel {
+  const baseRate = rows.filter((p) => !isPreToken(p)).length / rows.length;
+  const counts = new Map<string, [number, number]>();
+  for (const p of rows) {
+    const key = p.category ?? 'Other';
+    const c = counts.get(key) ?? [0, 0];
+    c[0] += isPreToken(p) ? 0 : 1;
+    c[1] += 1;
+    counts.set(key, c);
+  }
+  const catRate = new Map<string, number>();
+  for (const [key, [live, n]] of counts) catRate.set(key, (live + model.prob_cat_smooth_k * baseRate) / (n + model.prob_cat_smooth_k));
+  const X = rows.map((p) => probFeatures(p, asOf, medianAgeYears, catRate, baseRate));
+  const y = rows.map((p) => (isPreToken(p) ? 0 : 1));
+  const dims = X[0]!.length;
+  const mean = Array.from({ length: dims }, (_, j) => X.reduce((a, x) => a + x[j]!, 0) / X.length);
+  const sd = Array.from({ length: dims }, (_, j) => {
+    const v = X.reduce((a, x) => a + (x[j]! - mean[j]!) ** 2, 0) / X.length;
+    return Math.sqrt(v) || 1;
+  });
+  const Z = X.map((x) => x.map((v, j) => (v - mean[j]!) / sd[j]!));
+  const w = new Array<number>(dims).fill(0);
+  let bias = Math.log(baseRate / (1 - baseRate));
+  const n = Z.length;
+  for (let iter = 0; iter < 4000; iter++) {
+    const gw = new Array<number>(dims).fill(0);
+    let gb = 0;
+    for (let i = 0; i < n; i++) {
+      let z = bias;
+      for (let j = 0; j < dims; j++) z += w[j]! * Z[i]![j]!;
+      const d = 1 / (1 + Math.exp(-z)) - y[i]!;
+      gb += d;
+      for (let j = 0; j < dims; j++) gw[j]! += d * Z[i]![j]!;
+    }
+    bias -= (0.5 * gb) / n;
+    for (let j = 0; j < dims; j++) w[j]! -= (0.5 * (gw[j]! + model.prob_l2 * w[j]!)) / n;
+  }
+  return { weights: w, bias, mean, sd, catRate, baseRate, medianAgeYears };
+}
+
+function predictProbability(m: ProbModel, p: SnapshotProtocol, asOf: string): number {
+  const x = probFeatures(p, asOf, m.medianAgeYears, m.catRate, m.baseRate);
+  let z = m.bias;
+  for (let j = 0; j < x.length; j++) z += m.weights[j]! * ((x[j]! - m.mean[j]!) / m.sd[j]!);
+  return clamp(1 / (1 + Math.exp(-z)), 0.001, 0.999);
+}
+
+/** Fit the probability model on the standalone universe and validate it out-of-fold. */
+export function launchProbability(snapshot: Snapshot, model: ModelConstants = MODEL): { report: ProbabilityReport; predict: (p: SnapshotProtocol) => number } {
+  const universe = snapshot.protocols.filter(isStandalone);
+  const ages = universe
+    .map((p) => ageDays(snapshot.as_of, p.listed_at))
+    .filter((a): a is number => a !== null)
+    .map((a) => Math.min(a / 365.25, 8))
+    .sort((a, b) => a - b);
+  const medianAgeYears = ages.length > 0 ? ages[Math.floor(ages.length / 2)]! : 1;
+  const folds = model.prob_folds;
+  const oof: { p: number; y: number }[] = [];
+  for (let f = 0; f < folds; f++) {
+    const train = universe.filter((p) => slugHash(p.slug) % folds !== f);
+    const test = universe.filter((p) => slugHash(p.slug) % folds === f);
+    const m = fitProbability(train, snapshot.as_of, medianAgeYears, model);
+    for (const p of test) oof.push({ p: predictProbability(m, p, snapshot.as_of), y: isPreToken(p) ? 0 : 1 });
+  }
+  const pos = oof.filter((o) => o.y === 1).map((o) => o.p);
+  const neg = oof.filter((o) => o.y === 0).map((o) => o.p);
+  let wins = 0;
+  for (const a of pos) for (const b of neg) wins += a > b ? 1 : a === b ? 0.5 : 0;
+  const baseRate = pos.length / oof.length;
+  const report: ProbabilityReport = {
+    universe: universe.length,
+    live: pos.length,
+    pre_token: neg.length,
+    base_rate: round4(baseRate),
+    folds,
+    auc: round4(wins / (pos.length * neg.length)),
+    brier: round4(oof.reduce((a, o) => a + (o.p - o.y) ** 2, 0) / oof.length),
+    null_brier: round4(oof.reduce((a, o) => a + (baseRate - o.y) ** 2, 0) / oof.length),
+    features: PROB_FEATURES,
+  };
+  const full = fitProbability(universe, snapshot.as_of, medianAgeYears, model);
+  return { report, predict: (p) => predictProbability(full, p, snapshot.as_of) };
+}
+
 /** The full scoring of one protocol: every multiplier, so the dashboard can show its working. */
 export function scoreProtocol(
   p: SnapshotProtocol,
@@ -304,7 +497,7 @@ export function scoreProtocol(
   watchlist: Set<string>,
   multiples: { global: number; byCategory: Map<string, CategoryStat> },
   model: ModelConstants = MODEL,
-): { implied: number; age: number | null; parts: BoardRow['model'] } {
+): { implied: number; age: number | null; parts: Omit<BoardRow['model'], 'valuation_usd' | 'launch_probability'> } {
   const stat = multiples.byCategory.get(p.category ?? 'Other');
   const categoryMultiple = stat ? stat.multiple : multiples.global;
   const peers = stat ? stat.peers : 0;
@@ -346,16 +539,25 @@ export function scoreProtocol(
   };
 }
 
-/** The protocols the board ranks, strongest implied value first, ranks 1..n, watchlist fully covered. */
+/**
+ * The protocols the board ranks, strongest expected value first, ranks 1..n, watchlist fully
+ * covered. implied_value_usd is the expected value — peer-pricing valuation x launch
+ * probability — because that is the number a farmer is actually ranking by; the raw valuation
+ * and the probability travel in the model block so either half can be audited on its own.
+ */
 export function buildBoard(snapshot: Snapshot, model: ModelConstants = MODEL): BoardRow[] {
   const watchlist = new Set(snapshot.watchlist);
   const multiples = categoryMultiples(snapshot, model);
+  const prob = launchProbability(snapshot, model);
   const chosen = snapshot.protocols.filter(isRankable);
   const scored = chosen.map((p) => {
     const s = scoreProtocol(p, snapshot.as_of, watchlist, multiples, model);
-    return { p, ...s };
+    const probability = prob.predict(p);
+    const expected = Math.max(1, Math.round(s.implied * probability));
+    const econ = farmEconomics(p, s.age, probability, model);
+    return { p, ...s, probability, expected, econ };
   });
-  scored.sort((a, b) => b.implied - a.implied || b.p.tvl_usd - a.p.tvl_usd || (a.p.slug < b.p.slug ? -1 : 1));
+  scored.sort((a, b) => b.expected - a.expected || b.implied - a.implied || (a.p.slug < b.p.slug ? -1 : 1));
   return scored.map((s, i) => ({
     rank: i + 1,
     slug: s.p.slug,
@@ -371,9 +573,10 @@ export function buildBoard(snapshot: Snapshot, model: ModelConstants = MODEL): B
     token_status: 'pre-token' as const,
     on_watchlist: watchlist.has(s.p.slug),
     age_days: s.age,
-    implied_value_usd: s.implied,
-    model: s.parts,
-    farm_steps: farmSteps(s.p, s.age),
+    implied_value_usd: s.expected,
+    model: { ...s.parts, valuation_usd: s.implied, launch_probability: Math.round(s.probability * 1e6) / 1e6 },
+    farm: s.econ,
+    farm_steps: farmSteps(s.p, s.age, s.econ, s.probability),
   }));
 }
 
@@ -404,10 +607,57 @@ function capitalFor(p: SnapshotProtocol): number {
 
 function gasFor(chain: string): string {
   const c = chain.toLowerCase();
-  if (c === 'ethereum') return 'about $6-12 of ETH gas at quiet hours';
+  if (c === 'ethereum') return 'about $2-6 of ETH gas at quiet hours';
   if (c === 'bitcoin') return 'about $2-5 of BTC network fees';
   if (c === 'solana') return 'under $0.10 of SOL fees in total';
   return 'about $0.20-1 of gas on ' + chain;
+}
+
+/** Assumed gas cost of one transaction on a chain, for the plan costing. Stated, not hidden. */
+function gasUsdPerTx(chain: string): number {
+  const c = chain.toLowerCase();
+  if (c === 'ethereum') return 3;
+  if (c === 'bitcoin') return 3.5;
+  if (c === 'solana') return 0.05;
+  return 0.6;
+}
+
+/**
+ * The plan costed: transactions the 8 steps imply (fund, bridge leg when the first chain is not
+ * Ethereum, core position, second action, second-chain or cadence repeats over the hold window,
+ * weekly checks), gas at the stated per-chain assumption, swap/platform fees at 0.3% of capital,
+ * against an expected reward of launch probability x the stated $250 median-airdrop assumption.
+ * Net $/hour is over active time only; capital itself is returned, so it is not a cost.
+ */
+export function farmEconomics(p: SnapshotProtocol, age: number | null, probability: number, model: ModelConstants = MODEL): BoardRow['farm'] {
+  const chain = p.chains.length > 0 ? p.chains[0]! : 'Ethereum';
+  const secondChain = p.chains.length > 1 ? p.chains[1]! : null;
+  const capital = capitalFor(p);
+  const hold = holdDaysFor(age);
+  const weeks = Math.ceil(hold / 7);
+  const bridgeTxs = chain === 'Ethereum' ? 0 : 1;
+  const cadenceTxs = secondChain !== null ? 2 : weeks;
+  const txCount = 1 + bridgeTxs + 2 + 2 + cadenceTxs + weeks;
+  const gas = round4(
+    gasUsdPerTx(chain) * (txCount - (secondChain !== null ? 2 : 0)) + (secondChain !== null ? gasUsdPerTx(secondChain) * 2 : 0),
+  );
+  const fees = round4(capital * 0.003);
+  const totalCost = round4(gas + fees);
+  const activeHours = round4((10 + (bridgeTxs ? 15 : 5) + 15 + 10 + 15 + weeks * 10) / 60);
+  const expectedReward = round4(probability * model.airdrop_assumption_usd);
+  const netPerHour = round4((expectedReward - totalCost) / activeHours);
+  const verdict = netPerHour >= model.farm_verdict_min_per_hour ? 'FARM' : netPerHour >= model.marginal_verdict_min_per_hour ? 'MARGINAL' : 'WAIT';
+  return {
+    capital_usd: capital,
+    tx_count: txCount,
+    gas_usd: gas,
+    fees_usd: fees,
+    total_cost_usd: totalCost,
+    active_hours: activeHours,
+    expected_reward_usd: expectedReward,
+    net_per_hour_usd: netPerHour,
+    verdict,
+  };
 }
 
 function holdDaysFor(age: number | null): number {
@@ -522,8 +772,9 @@ const WALLET_OPENERS = [
   (n: string, ch: string) => `Use a separate wallet for ${n} rather than your main one; if a token arrives, it lands in an address whose history is purely this protocol. Cost: the first funding transfer only. Time: 10 minutes.`,
 ];
 
-/** One protocol's farm plan: 8 steps, built from its category, chains, TVL tier and age. */
-export function farmSteps(p: SnapshotProtocol, age: number | null): string[] {
+/** One protocol's farm plan: 8 steps, built from its category, chains, TVL tier and age,
+ *  closing with the costed verdict so the board row carries its own economics. */
+export function farmSteps(p: SnapshotProtocol, age: number | null, econ?: BoardRow['farm'], probability?: number): string[] {
   const h = slugHash(p.slug);
   const chain = p.chains.length > 0 ? p.chains[0]! : 'Ethereum';
   const secondChain = p.chains.length > 1 ? p.chains[1]! : null;
@@ -546,7 +797,11 @@ export function farmSteps(p: SnapshotProtocol, age: number | null): string[] {
   }
   steps.push(`Hold the main position for at least ${hold} days without withdrawing below half, so the wallet appears in several weekly snapshots rather than one. Cost: the capital stays deployed. Time: ${hold} days.`);
   steps.push(`Once a week, open ${p.name}'s own points, rewards or governance page from the link inside its app — never from a search result or airdrop aggregator — and screenshot your standing. Cost: nothing, and never pay a fee to claim early. Time: 5 minutes a week.`);
-  steps.push(`Keep a simple log — wallet, dates, amounts, transaction hashes — for ${p.name}; if a claim ever opens, an organised record is the difference between claiming in an hour and missing the window. Cost: nothing. Time: 5 minutes to set up.`);
+  if (econ !== undefined && probability !== undefined) {
+    steps.push(`Verdict: ${econ.verdict}. This plan is about ${econ.tx_count} transactions, $${econ.total_cost_usd.toFixed(2)} of gas and fees and ${econ.active_hours.toFixed(1)} active hours; at a ${(probability * 100).toFixed(0)}% launch probability and a stated $250 median-airdrop assumption the expected reward is $${econ.expected_reward_usd.toFixed(0)}, net $${econ.net_per_hour_usd.toFixed(2)}/hour. Keep a log of wallet, dates and hashes for ${p.name} either way. Cost: $${econ.total_cost_usd.toFixed(2)} all-in. Time: ${econ.active_hours.toFixed(1)} hours active over ${hold} days.`);
+  } else {
+    steps.push(`Keep a simple log — wallet, dates, amounts, transaction hashes — for ${p.name}; if a claim ever opens, an organised record is the difference between claiming in an hour and missing the window. Cost: nothing. Time: 5 minutes to set up.`);
+  }
   return steps.map((s) => (s.length > 600 ? `${s.slice(0, 596)}...` : s));
 }
 
@@ -578,6 +833,9 @@ export function buildRadar(snapshot: Snapshot, model: ModelConstants = MODEL): {
   const categories = [...multiples.byCategory.values()]
     .filter((s) => board.some((r) => (r.category ?? 'Other') === s.category))
     .sort((a, b) => b.peers - a.peers || (a.category < b.category ? -1 : 1));
+  const standalone = snapshot.protocols.filter(isStandalone);
+  const verdicts = { FARM: 0, MARGINAL: 0, WAIT: 0 };
+  for (const r of board) verdicts[r.farm.verdict] += 1;
   const radar: RadarData = {
     as_of: snapshot.as_of,
     source: snapshot.source,
@@ -589,6 +847,14 @@ export function buildRadar(snapshot: Snapshot, model: ModelConstants = MODEL): {
     board_size: board.length,
     early_size: board.filter((r) => !watchlist.has(r.slug)).length,
     live_size: live.length,
+    probability: launchProbability(snapshot, model).report,
+    lanes: {
+      total: snapshot.protocols.length,
+      ranked_pre_token: board.length,
+      live_standalone: standalone.filter((p) => !isPreToken(p)).length,
+      excluded_products: snapshot.protocols.length - standalone.length,
+    },
+    verdicts,
     categories,
     rows: board,
     live,
